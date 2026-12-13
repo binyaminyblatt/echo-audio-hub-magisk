@@ -295,15 +295,7 @@ jobs:
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
           ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
-          mkdir -p /opt/arm-sysroot/lib/pkgconfig
-          cat > /opt/arm-sysroot/lib/pkgconfig/boost.pc <<'BPC'
-          prefix=/opt/arm-sysroot
-          includedir=${prefix}/include
-          Name: Boost
-          Description: Header-only Boost
-          Version: 1.83.0
-          Cflags: -I${includedir}
-          BPC
+          sudo ln -sfn /usr/include/boost "/opt/toolchain/${TC_PREFIX}/sysroot/usr/include/boost"
           mkdir -p /tmp/src
       - name: Build static libogg, libvorbis, libflac, libmpg123, libcurl, fmt
         run: |
@@ -375,6 +367,7 @@ jobs:
           cd /tmp/src
           git clone --depth 1 --branch "v${MPD_VER}" https://github.com/MusicPlayerDaemon/MPD.git
           cd MPD
+          export BOOST_ROOT="/opt/toolchain/${TC_PREFIX}/sysroot/usr"
           cat > /tmp/meson-cross.txt <<EOF
           [binaries]
           c = '/opt/toolchain/bin/${TC_PREFIX}-gcc'
