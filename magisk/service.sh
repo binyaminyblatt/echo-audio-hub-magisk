@@ -3,6 +3,8 @@ MODDIR="${0%/*}"
 DATA_DIR="/data/adb/echo_audio_hub"
 CONF_PATH="$DATA_DIR/config.conf"
 SHAIRPORT_CONF="$DATA_DIR/shairport-sync.conf"
+MPD_CONF="$DATA_DIR/mpd.conf"
+MPD_DIR="$DATA_DIR/mpd"
 LOG_PATH="$DATA_DIR/daemon.log"
 PID_FILE="$DATA_DIR/supervisors.pid"
 
@@ -10,7 +12,7 @@ AIRPLAY_FIFO="$DATA_DIR/airplay.fifo"
 SNAPCAST_FIFO="$DATA_DIR/snapcast.fifo"
 MPD_FIFO="$DATA_DIR/mpd.fifo"
 
-mkdir -p "$DATA_DIR"
+mkdir -p "$DATA_DIR" "$MPD_DIR/playlists"
 chmod 750 "$DATA_DIR"
 
 log() {
@@ -30,6 +32,8 @@ fi
 killall aaudio_mixer 2>/dev/null || true
 killall shairport-sync 2>/dev/null || true
 killall snapclient 2>/dev/null || true
+killall dlna_bridge 2>/dev/null || true
+killall mpd 2>/dev/null || true
 sleep 1
 
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
@@ -64,6 +68,14 @@ ENABLE_SNAPCAST=0
 SNAPCAST_HOST=""
 SNAPCAST_PORT=1704
 SNAPCAST_HOST_ID=""
+
+# MPD (port 6600 -> mpd.fifo)
+ENABLE_MPD=1
+MPD_PORT=6600
+
+# DLNA/UPnP MediaRenderer (forwards to MPD on 127.0.0.1:MPD_PORT)
+ENABLE_DLNA=1
+DLNA_PORT=49152
 EOF
     log "Wrote default config.conf for DEVICE_NAME=${DEVICE_NAME}"
 fi
@@ -100,6 +112,28 @@ sessioncontrol = {
 };
 EOF
     log "Wrote default shairport-sync.conf for ${DEVICE_NAME}"
+fi
+
+if [ ! -f "$MPD_CONF" ]; then
+    cat > "$MPD_CONF" <<EOF
+music_directory      "${MPD_DIR}"
+playlist_directory   "${MPD_DIR}/playlists"
+db_file              "${MPD_DIR}/database"
+state_file           "${MPD_DIR}/state"
+sticker_file         "${MPD_DIR}/sticker.sql"
+bind_to_address      "0.0.0.0"
+port                 "${MPD_PORT:-6600}"
+auto_update          "no"
+restore_paused       "yes"
+audio_output {
+    type             "fifo"
+    name             "${DEVICE_NAME} Mixer FIFO"
+    path             "${MPD_FIFO}"
+    format           "44100:16:2"
+    mixer_type       "software"
+}
+EOF
+    log "Wrote default mpd.conf for ${DEVICE_NAME}"
 fi
 
 # 1. Start multi-FIFO AAudio mixer
@@ -145,6 +179,39 @@ if [ "${ENABLE_SNAPCAST:-0}" = "1" ] && [ -n "$SNAPCAST_HOST" ] && [ -x "$MODDIR
                 2>> "$LOG_PATH"
             rc=$?
             log "snapclient exited (rc=$rc); restarting in 5s"
+            sleep 5
+        done
+    ) &
+    echo "$!" >> "$PID_FILE"
+fi
+
+# 4. Start MPD (port 6600 -> mpd.fifo)
+if [ "${ENABLE_MPD:-1}" = "1" ] && [ -x "$MODDIR/bin/mpd" ]; then
+    (
+        while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
+            log "Starting mpd (port ${MPD_PORT:-6600})"
+            "$MODDIR/bin/mpd" --no-daemon --stderr "$MPD_CONF" >> "$LOG_PATH" 2>&1
+            rc=$?
+            log "mpd exited (rc=$rc); restarting in 5s"
+            sleep 5
+        done
+    ) &
+    echo "$!" >> "$PID_FILE"
+fi
+
+# 5. Start DLNA/UPnP MediaRenderer bridge (-> MPD 127.0.0.1:MPD_PORT)
+if [ "${ENABLE_DLNA:-1}" = "1" ] && [ -x "$MODDIR/bin/dlna_bridge" ]; then
+    sleep 1
+    (
+        while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
+            log "Starting dlna_bridge (${DEVICE_NAME} DLNA, port ${DLNA_PORT:-49152})"
+            "$MODDIR/bin/dlna_bridge" \
+                -name "$DEVICE_NAME" \
+                -port "${DLNA_PORT:-49152}" \
+                -mpd "127.0.0.1:${MPD_PORT:-6600}" \
+                >> "$LOG_PATH" 2>&1
+            rc=$?
+            log "dlna_bridge exited (rc=$rc); restarting in 5s"
             sleep 5
         done
     ) &
