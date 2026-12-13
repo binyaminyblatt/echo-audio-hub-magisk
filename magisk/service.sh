@@ -4,6 +4,7 @@ DATA_DIR="/data/adb/echo_audio_hub"
 CONF_PATH="$DATA_DIR/config.conf"
 SHAIRPORT_CONF="$DATA_DIR/shairport-sync.conf"
 LOG_PATH="$DATA_DIR/daemon.log"
+PID_FILE="$DATA_DIR/supervisors.pid"
 
 AIRPLAY_FIFO="$DATA_DIR/airplay.fifo"
 SNAPCAST_FIFO="$DATA_DIR/snapcast.fifo"
@@ -19,10 +20,21 @@ log() {
     fi
 }
 
+# Stop previous supervisors cleanly before starting new ones
+if [ -f "$PID_FILE" ]; then
+    while read -r pid; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done < "$PID_FILE"
+    rm -f "$PID_FILE"
+fi
+killall aaudio_mixer 2>/dev/null || true
+killall shairport-sync 2>/dev/null || true
+killall snapclient 2>/dev/null || true
+sleep 1
+
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 2
 done
-sleep 5
 
 for f in "$AIRPLAY_FIFO" "$SNAPCAST_FIFO" "$MPD_FIFO"; do
     if [ ! -p "$f" ]; then
@@ -31,7 +43,6 @@ for f in "$AIRPLAY_FIFO" "$SNAPCAST_FIFO" "$MPD_FIFO"; do
     fi
 done
 
-# Default device name from /data/adb/echo_identity.conf if available
 DEVICE_NAME=""
 if [ -f /data/adb/echo_identity.conf ]; then
     # shellcheck disable=SC1091
@@ -40,7 +51,6 @@ fi
 [ -z "$DEVICE_NAME" ] && DEVICE_NAME="$(getprop ro.product.model)"
 [ -z "$DEVICE_NAME" ] && DEVICE_NAME="Echo Show 5"
 
-# Auto-create config.conf on first boot
 if [ ! -f "$CONF_PATH" ]; then
     cat > "$CONF_PATH" <<EOF
 # Echo Audio Hub Configuration
@@ -49,10 +59,11 @@ DEVICE_NAME="${DEVICE_NAME}"
 # AirPlay (shairport-sync with built-in tinysvcmdns)
 ENABLE_AIRPLAY=1
 
-# Snapcast (set SNAPCAST_HOST to your Snapcast server IP/hostname and set ENABLE_SNAPCAST=1)
+# Snapcast (Music Assistant or standalone Snapserver on port 1704)
 ENABLE_SNAPCAST=0
 SNAPCAST_HOST=""
 SNAPCAST_PORT=1704
+SNAPCAST_HOST_ID=""
 EOF
     log "Wrote default config.conf for DEVICE_NAME=${DEVICE_NAME}"
 fi
@@ -60,7 +71,6 @@ fi
 # shellcheck disable=SC1090
 . "$CONF_PATH"
 
-# Generate shairport-sync.conf if missing
 if [ ! -f "$SHAIRPORT_CONF" ]; then
     cat > "$SHAIRPORT_CONF" <<EOF
 general = {
@@ -70,7 +80,14 @@ general = {
     mdns_backend = "tinysvcmdns";
     volume_range_db = 60;
     ignore_volume_control = "no";
+};
+
+diagnostics = {
     log_verbosity = 1;
+};
+
+metadata = {
+    enabled = "no";
 };
 
 pipe = {
@@ -85,12 +102,6 @@ EOF
     log "Wrote default shairport-sync.conf for ${DEVICE_NAME}"
 fi
 
-# Clean up any old instances
-killall aaudio_mixer 2>/dev/null || true
-killall shairport-sync 2>/dev/null || true
-killall snapclient 2>/dev/null || true
-sleep 1
-
 # 1. Start multi-FIFO AAudio mixer
 (
     while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
@@ -101,6 +112,7 @@ sleep 1
         sleep 3
     done
 ) &
+echo "$!" >> "$PID_FILE"
 
 sleep 1
 
@@ -115,16 +127,19 @@ if [ "${ENABLE_AIRPLAY:-1}" = "1" ] && [ -x "$MODDIR/bin/shairport-sync" ]; then
             sleep 5
         done
     ) &
+    echo "$!" >> "$PID_FILE"
 fi
 
 # 3. Start Snapcast (snapclient) when enabled and host is configured
 if [ "${ENABLE_SNAPCAST:-0}" = "1" ] && [ -n "$SNAPCAST_HOST" ] && [ -x "$MODDIR/bin/snapclient" ]; then
+    HOST_ID="${SNAPCAST_HOST_ID:-$(echo "$DEVICE_NAME" | tr ' ' '_' | tr '[:upper:]' '[:lower:]')}"
     (
         while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
-            log "Starting snapclient (${SNAPCAST_HOST}:${SNAPCAST_PORT:-1704})"
+            log "Starting snapclient (${SNAPCAST_HOST}:${SNAPCAST_PORT:-1704}, hostID=${HOST_ID})"
             "$MODDIR/bin/snapclient" \
                 --host "$SNAPCAST_HOST" \
                 --port "${SNAPCAST_PORT:-1704}" \
+                --hostID "$HOST_ID" \
                 --player file \
                 --soundcard "$SNAPCAST_FIFO" \
                 --sampleformat "44100:16:2" \
@@ -134,4 +149,5 @@ if [ "${ENABLE_SNAPCAST:-0}" = "1" ] && [ -n "$SNAPCAST_HOST" ] && [ -x "$MODDIR
             sleep 5
         done
     ) &
+    echo "$!" >> "$PID_FILE"
 fi
