@@ -96,6 +96,13 @@ fi
 # shellcheck disable=SC1090
 . "$CONF_PATH"
 
+# Set a unique POSIX hostname (LineageOS defaults to "localhost", which collides in tinysvcmdns mDNS & Snapcast)
+SYS_HOSTNAME="$(printf '%s' "$DEVICE_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9 -' | tr ' ' '-' | sed 's/-\+/-/g; s/^-//; s/-$//')"
+if [ -n "$SYS_HOSTNAME" ] && [ "$(hostname 2>/dev/null)" = "localhost" ]; then
+    hostname "$SYS_HOSTNAME" 2>/dev/null || true
+    log "Set system hostname to ${SYS_HOSTNAME} (was localhost)"
+fi
+
 if [ ! -f "$SHAIRPORT_CONF" ]; then
     AIRPLAY_ID="$(printf '%s' "$DEVICE_NAME" | sha256sum 2>/dev/null | cut -c1-12)"
     [ -z "$AIRPLAY_ID" ] && AIRPLAY_ID="$(tr -d ':' < /sys/class/net/wlan0/address 2>/dev/null | cut -c1-12)"
