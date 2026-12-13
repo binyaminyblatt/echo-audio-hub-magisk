@@ -97,9 +97,17 @@ fi
 . "$CONF_PATH"
 
 if [ ! -f "$SHAIRPORT_CONF" ]; then
+    AIRPLAY_ID="$(printf '%s' "$DEVICE_NAME" | sha256sum 2>/dev/null | cut -c1-12)"
+    [ -z "$AIRPLAY_ID" ] && AIRPLAY_ID="$(tr -d ':' < /sys/class/net/wlan0/address 2>/dev/null | cut -c1-12)"
+    if [ -n "$AIRPLAY_ID" ]; then
+        AIRPLAY_ID_LINE="    airplay_device_id = 0x${AIRPLAY_ID};"
+    else
+        AIRPLAY_ID_LINE=""
+    fi
     cat > "$SHAIRPORT_CONF" <<EOF
 general = {
     name = "${DEVICE_NAME} (AirPlay)";
+${AIRPLAY_ID_LINE}
     interpolation = "basic";
     output_backend = "pipe";
     mdns_backend = "tinysvcmdns";
@@ -124,7 +132,7 @@ sessioncontrol = {
     session_timeout = 120;
 };
 EOF
-    log "Wrote default shairport-sync.conf for ${DEVICE_NAME} (AirPlay)"
+    log "Wrote default shairport-sync.conf for ${DEVICE_NAME} (AirPlay, id=0x${AIRPLAY_ID:-auto})"
 fi
 
 if [ ! -f "$MPD_CONF" ]; then
