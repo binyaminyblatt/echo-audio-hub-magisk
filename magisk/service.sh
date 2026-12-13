@@ -140,10 +140,9 @@ if [ "${ENABLE_SNAPCAST:-0}" = "1" ] && [ -n "$SNAPCAST_HOST" ] && [ -x "$MODDIR
                 --host "$SNAPCAST_HOST" \
                 --port "${SNAPCAST_PORT:-1704}" \
                 --hostID "$HOST_ID" \
-                --player file \
-                --soundcard "$SNAPCAST_FIFO" \
+                --player "file:filename=${SNAPCAST_FIFO}" \
                 --sampleformat "44100:16:2" \
-                >> "$LOG_PATH" 2>&1
+                2>> "$LOG_PATH"
             rc=$?
             log "snapclient exited (rc=$rc); restarting in 5s"
             sleep 5
