@@ -67,7 +67,7 @@ jobs:
           "$TC_GCC" --version
           sudo mkdir -p /opt/arm-sysroot && sudo chown "$(id -u):$(id -g)" /opt/arm-sysroot
           mkdir -p /tmp/src
-      - name: Build static OpenSSL (libcrypto)
+      - name: Build static OpenSSL (libcrypto + libssl)
         run: |
           cd /tmp/src
           curl -fsSL "https://www.openssl.org/source/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
@@ -78,6 +78,11 @@ jobs:
             -static -O2
           make -j"$(nproc)" build_libs
           make install_dev
+      - name: Upload static ARMv7 OpenSSL sysroot for snapclient
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-openssl-sysroot
+          path: /opt/arm-sysroot
       - name: Build static popt
         run: |
           cd /tmp/src
@@ -134,12 +139,18 @@ jobs:
           path: dist/bin/shairport-sync
 
   build-snapclient:
+    needs: [build-shairport]
     runs-on: ubuntu-latest
     steps:
       - name: Install host build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git libboost-dev
+      - name: Download static ARMv7 OpenSSL sysroot
+        uses: actions/download-artifact@v4
+        with:
+          name: arm-openssl-sysroot
+          path: /opt/arm-sysroot
       - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
           sudo mkdir -p /opt/toolchain
@@ -154,15 +165,16 @@ jobs:
           echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
+          ls -la /opt/arm-sysroot/lib /opt/arm-sysroot/lib64 2>/dev/null || true
           mkdir -p /tmp/src
       - name: Build static snapclient (file/pipe PCM only)
         run: |
           cd /tmp/src
           git clone --depth 1 --branch "v${SNAPCAST_VER}" https://github.com/badaix/snapcast.git
           cd snapcast
-          # Make ALSA and OpenSSL optional (we only need plain TCP + file/FIFO PCM output)
           sed -i 's/pkg_search_module(ALSA REQUIRED alsa)/pkg_search_module(ALSA alsa)/' CMakeLists.txt
-          sed -i 's/find_package(OpenSSL REQUIRED)/set(OPENSSL_FOUND FALSE)/' CMakeLists.txt
+          LIB_DIR="/opt/arm-sysroot/lib"
+          [ -f /opt/arm-sysroot/lib64/libcrypto.a ] && LIB_DIR="/opt/arm-sysroot/lib64"
           cmake -S . -B build -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=armv7l \
@@ -172,6 +184,9 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-static" \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DOPENSSL_INCLUDE_DIR=/opt/arm-sysroot/include \
+            -DOPENSSL_CRYPTO_LIBRARY="$LIB_DIR/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$LIB_DIR/libssl.a" \
             -DBoost_INCLUDE_DIR=/usr/include \
             -DBUILD_SERVER=OFF \
             -DBUILD_CLIENT=ON \
