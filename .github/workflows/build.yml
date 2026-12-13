@@ -58,12 +58,12 @@ jobs:
           sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
           rm -f /tmp/tc.tar.xz
           echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
-          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
+          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v '\.br_real$' | head -n1)"
           TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
           echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
           echo "TC_HOST=${TC_PREFIX}" >> "$GITHUB_ENV"
           echo "SYSROOT=/opt/arm-sysroot" >> "$GITHUB_ENV"
-          echo "Detected prefix: $TC_PREFIX"
+          echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
           sudo mkdir -p /opt/arm-sysroot && sudo chown "$(id -u):$(id -g)" /opt/arm-sysroot
           mkdir -p /tmp/src
@@ -149,10 +149,10 @@ jobs:
           sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
           rm -f /tmp/tc.tar.xz
           echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
-          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
+          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v '\.br_real$' | head -n1)"
           TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
           echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
-          echo "Detected prefix: $TC_PREFIX"
+          echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
           mkdir -p /tmp/src
       - name: Build static snapclient (file/pipe PCM only)
