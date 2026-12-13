@@ -165,7 +165,8 @@ jobs:
           echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
-          ls -la /opt/arm-sysroot/lib /opt/arm-sysroot/lib64 2>/dev/null || true
+          # Symlink header-only Boost into /opt/arm-sysroot/include so cross-gcc never sees x86_64 /usr/include
+          ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
           mkdir -p /tmp/src
       - name: Build static snapclient (file/pipe PCM only)
         run: |
@@ -187,7 +188,7 @@ jobs:
             -DOPENSSL_INCLUDE_DIR=/opt/arm-sysroot/include \
             -DOPENSSL_CRYPTO_LIBRARY="$LIB_DIR/libcrypto.a" \
             -DOPENSSL_SSL_LIBRARY="$LIB_DIR/libssl.a" \
-            -DBoost_INCLUDE_DIR=/usr/include \
+            -DBoost_INCLUDE_DIR=/opt/arm-sysroot/include \
             -DBUILD_SERVER=OFF \
             -DBUILD_CLIENT=ON \
             -DBUILD_TESTS=OFF \
