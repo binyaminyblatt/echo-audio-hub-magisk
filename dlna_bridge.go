@@ -26,15 +26,19 @@ import (
 const ssdpAddr = "239.255.255.250:1900"
 
 type Bridge struct {
-	name    string
-	uuid    string
-	ip      string
-	port    int
-	mpdAddr string
-	mu      sync.Mutex
-	curURI  string
-	muted   bool
-	lastVol int
+	name     string
+	uuid     string
+	ip       string
+	port     int
+	mpdAddr  string
+	bootID   int64
+	mu       sync.Mutex
+	curURI   string
+	curMeta  string
+	muted    bool
+	lastVol  int
+	seenMu   sync.Mutex
+	lastSeen map[string]time.Time
 }
 
 func localIPv4() string {
@@ -61,6 +65,29 @@ func localIPv4() string {
 		}
 	}
 	return "127.0.0.1"
+}
+
+func ifaceForIP(ip string) *net.Interface {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	for i := range ifaces {
+		ifc := &ifaces[i]
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && ipn.IP.String() == ip {
+				return ifc
+			}
+		}
+	}
+	return nil
 }
 
 func makeUUID(name string) string {
@@ -139,13 +166,20 @@ func soapResp(w http.ResponseWriter, service, action, inner string) {
 </s:Envelope>`, action, service, inner, action)
 }
 
+func (b *Bridge) friendlyName() string {
+	if strings.HasSuffix(b.name, "(DLNA)") {
+		return b.name
+	}
+	return b.name + " (DLNA)"
+}
+
 func (b *Bridge) deviceXML() string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
+<root xmlns="urn:schemas-upnp-org:device-1-0" configId="1">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <device>
     <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
-    <friendlyName>%s (DLNA)</friendlyName>
+    <friendlyName>%s</friendlyName>
     <manufacturer>blattfam</manufacturer>
     <modelName>Echo Audio Hub</modelName>
     <UDN>uuid:%s</UDN>
@@ -173,44 +207,196 @@ func (b *Bridge) deviceXML() string {
       </service>
     </serviceList>
   </device>
-</root>`, xmlEscape(b.name), b.uuid)
+</root>`, xmlEscape(b.friendlyName()), b.uuid)
 }
 
 const avtSCPD = `<?xml version="1.0" encoding="utf-8"?>
 <scpd xmlns="urn:schemas-upnp-org:service-1-0">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <actionList>
-    <action><name>SetAVTransportURI</name></action>
-    <action><name>Play</name></action>
-    <action><name>Pause</name></action>
-    <action><name>Stop</name></action>
-    <action><name>Seek</name></action>
-    <action><name>GetTransportInfo</name></action>
-    <action><name>GetPositionInfo</name></action>
-    <action><name>GetMediaInfo</name></action>
+    <action>
+      <name>SetAVTransportURI</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>CurrentURI</name><direction>in</direction><relatedStateVariable>AVTransportURI</relatedStateVariable></argument>
+        <argument><name>CurrentURIMetaData</name><direction>in</direction><relatedStateVariable>AVTransportURIMetaData</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>Play</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Speed</name><direction>in</direction><relatedStateVariable>TransportPlaySpeed</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>Pause</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>Stop</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>Seek</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Unit</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekMode</relatedStateVariable></argument>
+        <argument><name>Target</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SeekTarget</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetTransportInfo</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>CurrentTransportState</name><direction>out</direction><relatedStateVariable>TransportState</relatedStateVariable></argument>
+        <argument><name>CurrentTransportStatus</name><direction>out</direction><relatedStateVariable>TransportStatus</relatedStateVariable></argument>
+        <argument><name>CurrentSpeed</name><direction>out</direction><relatedStateVariable>TransportPlaySpeed</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetPositionInfo</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Track</name><direction>out</direction><relatedStateVariable>CurrentTrack</relatedStateVariable></argument>
+        <argument><name>TrackDuration</name><direction>out</direction><relatedStateVariable>CurrentTrackDuration</relatedStateVariable></argument>
+        <argument><name>TrackMetaData</name><direction>out</direction><relatedStateVariable>CurrentTrackMetaData</relatedStateVariable></argument>
+        <argument><name>TrackURI</name><direction>out</direction><relatedStateVariable>CurrentTrackURI</relatedStateVariable></argument>
+        <argument><name>RelTime</name><direction>out</direction><relatedStateVariable>RelativeTimePosition</relatedStateVariable></argument>
+        <argument><name>AbsTime</name><direction>out</direction><relatedStateVariable>AbsoluteTimePosition</relatedStateVariable></argument>
+        <argument><name>RelCount</name><direction>out</direction><relatedStateVariable>RelativeCounterPosition</relatedStateVariable></argument>
+        <argument><name>AbsCount</name><direction>out</direction><relatedStateVariable>AbsoluteCounterPosition</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetMediaInfo</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>NrTracks</name><direction>out</direction><relatedStateVariable>NumberOfTracks</relatedStateVariable></argument>
+        <argument><name>MediaDuration</name><direction>out</direction><relatedStateVariable>CurrentMediaDuration</relatedStateVariable></argument>
+        <argument><name>CurrentURI</name><direction>out</direction><relatedStateVariable>AVTransportURI</relatedStateVariable></argument>
+        <argument><name>CurrentURIMetaData</name><direction>out</direction><relatedStateVariable>AVTransportURIMetaData</relatedStateVariable></argument>
+        <argument><name>NextURI</name><direction>out</direction><relatedStateVariable>NextAVTransportURI</relatedStateVariable></argument>
+        <argument><name>NextURIMetaData</name><direction>out</direction><relatedStateVariable>NextAVTransportURIMetaData</relatedStateVariable></argument>
+        <argument><name>PlayMedium</name><direction>out</direction><relatedStateVariable>PlaybackStorageMedium</relatedStateVariable></argument>
+        <argument><name>RecordMedium</name><direction>out</direction><relatedStateVariable>RecordStorageMedium</relatedStateVariable></argument>
+        <argument><name>WriteStatus</name><direction>out</direction><relatedStateVariable>RecordMediumWriteStatus</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetDeviceCapabilities</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>PlayMedia</name><direction>out</direction><relatedStateVariable>PossiblePlaybackStorageMedia</relatedStateVariable></argument>
+        <argument><name>RecMedia</name><direction>out</direction><relatedStateVariable>PossibleRecordStorageMedia</relatedStateVariable></argument>
+        <argument><name>RecQualityModes</name><direction>out</direction><relatedStateVariable>PossibleRecordQualityModes</relatedStateVariable></argument>
+      </argumentList>
+    </action>
   </actionList>
-  <serviceStateTable/>
+  <serviceStateTable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_SeekMode</name><dataType>string</dataType><allowedValueList><allowedValue>REL_TIME</allowedValue></allowedValueList></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_SeekTarget</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>TransportState</name><dataType>string</dataType><allowedValueList><allowedValue>STOPPED</allowedValue><allowedValue>PLAYING</allowedValue><allowedValue>PAUSED_PLAYBACK</allowedValue></allowedValueList></stateVariable>
+    <stateVariable sendEvents="no"><name>TransportStatus</name><dataType>string</dataType><allowedValueList><allowedValue>OK</allowedValue><allowedValue>ERROR_OCCURRED</allowedValue></allowedValueList></stateVariable>
+    <stateVariable sendEvents="no"><name>TransportPlaySpeed</name><dataType>string</dataType><allowedValueList><allowedValue>1</allowedValue></allowedValueList></stateVariable>
+    <stateVariable sendEvents="no"><name>CurrentTrack</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>CurrentTrackDuration</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>CurrentTrackMetaData</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>CurrentTrackURI</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>RelativeTimePosition</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>AbsoluteTimePosition</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>RelativeCounterPosition</name><dataType>i4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>AbsoluteCounterPosition</name><dataType>i4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>NumberOfTracks</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>CurrentMediaDuration</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>AVTransportURI</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>AVTransportURIMetaData</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>NextAVTransportURI</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>NextAVTransportURIMetaData</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>PlaybackStorageMedium</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>RecordStorageMedium</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>RecordMediumWriteStatus</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>PossiblePlaybackStorageMedia</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>PossibleRecordStorageMedia</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>PossibleRecordQualityModes</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>LastChange</name><dataType>string</dataType></stateVariable>
+  </serviceStateTable>
 </scpd>`
 
 const rcSCPD = `<?xml version="1.0" encoding="utf-8"?>
 <scpd xmlns="urn:schemas-upnp-org:service-1-0">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <actionList>
-    <action><name>GetVolume</name></action>
-    <action><name>SetVolume</name></action>
-    <action><name>GetMute</name></action>
-    <action><name>SetMute</name></action>
+    <action>
+      <name>GetVolume</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>
+        <argument><name>CurrentVolume</name><direction>out</direction><relatedStateVariable>Volume</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>SetVolume</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>
+        <argument><name>DesiredVolume</name><direction>in</direction><relatedStateVariable>Volume</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetMute</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>
+        <argument><name>CurrentMute</name><direction>out</direction><relatedStateVariable>Mute</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>SetMute</name>
+      <argumentList>
+        <argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>
+        <argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>
+        <argument><name>DesiredMute</name><direction>in</direction><relatedStateVariable>Mute</relatedStateVariable></argument>
+      </argumentList>
+    </action>
   </actionList>
-  <serviceStateTable/>
+  <serviceStateTable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_Channel</name><dataType>string</dataType><allowedValueList><allowedValue>Master</allowedValue></allowedValueList></stateVariable>
+    <stateVariable sendEvents="no"><name>Volume</name><dataType>ui2</dataType><allowedValueRange><minimum>0</minimum><maximum>100</maximum><step>1</step></allowedValueRange></stateVariable>
+    <stateVariable sendEvents="no"><name>Mute</name><dataType>boolean</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>LastChange</name><dataType>string</dataType></stateVariable>
+  </serviceStateTable>
 </scpd>`
 
 const cmSCPD = `<?xml version="1.0" encoding="utf-8"?>
 <scpd xmlns="urn:schemas-upnp-org:service-1-0">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <actionList>
-    <action><name>GetProtocolInfo</name></action>
+    <action>
+      <name>GetProtocolInfo</name>
+      <argumentList>
+        <argument><name>Source</name><direction>out</direction><relatedStateVariable>SourceProtocolInfo</relatedStateVariable></argument>
+        <argument><name>Sink</name><direction>out</direction><relatedStateVariable>SinkProtocolInfo</relatedStateVariable></argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetCurrentConnectionIDs</name>
+      <argumentList>
+        <argument><name>ConnectionIDs</name><direction>out</direction><relatedStateVariable>CurrentConnectionIDs</relatedStateVariable></argument>
+      </argumentList>
+    </action>
   </actionList>
-  <serviceStateTable/>
+  <serviceStateTable>
+    <stateVariable sendEvents="yes"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>SinkProtocolInfo</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>CurrentConnectionIDs</name><dataType>string</dataType></stateVariable>
+  </serviceStateTable>
 </scpd>`
 
 func fmtTime(sec float64) string {
@@ -249,8 +435,10 @@ func (b *Bridge) handleAVT(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "SetAVTransportURI":
 		uri := extractTag(body, "CurrentURI")
+		meta := extractTag(body, "CurrentURIMetaData")
 		b.mu.Lock()
 		b.curURI = uri
+		b.curMeta = meta
 		b.mu.Unlock()
 		if uri != "" {
 			quoted := `"` + strings.ReplaceAll(uri, `"`, `\"`) + `"`
@@ -291,17 +479,21 @@ func (b *Bridge) handleAVT(w http.ResponseWriter, r *http.Request) {
 		dur, _ := strconv.ParseFloat(st["duration"], 64)
 		b.mu.Lock()
 		uri := b.curURI
+		meta := b.curMeta
 		b.mu.Unlock()
 		soapResp(w, svc, action, fmt.Sprintf(
-			"<Track>1</Track><TrackDuration>%s</TrackDuration><TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI><RelTime>%s</RelTime><AbsTime>%s</AbsTime><RelCount>0</RelCount><AbsCount>0</AbsCount>",
-			fmtTime(dur), xmlEscape(uri), fmtTime(elapsed), fmtTime(elapsed)))
+			"<Track>1</Track><TrackDuration>%s</TrackDuration><TrackMetaData>%s</TrackMetaData><TrackURI>%s</TrackURI><RelTime>%s</RelTime><AbsTime>%s</AbsTime><RelCount>0</RelCount><AbsCount>0</AbsCount>",
+			fmtTime(dur), xmlEscape(meta), xmlEscape(uri), fmtTime(elapsed), fmtTime(elapsed)))
 	case "GetMediaInfo":
 		b.mu.Lock()
 		uri := b.curURI
+		meta := b.curMeta
 		b.mu.Unlock()
 		soapResp(w, svc, action, fmt.Sprintf(
-			"<NrTracks>1</NrTracks><MediaDuration>00:00:00</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData><PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium><WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
-			xmlEscape(uri)))
+			"<NrTracks>1</NrTracks><MediaDuration>00:00:00</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData>%s</CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData><PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium><WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
+			xmlEscape(uri), xmlEscape(meta)))
+	case "GetDeviceCapabilities":
+		soapResp(w, svc, action, "<PlayMedia>NETWORK</PlayMedia><RecMedia>NOT_IMPLEMENTED</RecMedia><RecQualityModes>NOT_IMPLEMENTED</RecQualityModes>")
 	default:
 		soapResp(w, svc, action, "")
 	}
@@ -364,7 +556,8 @@ func (b *Bridge) handleRC(w http.ResponseWriter, r *http.Request) {
 func (b *Bridge) handleCM(w http.ResponseWriter, r *http.Request) {
 	action := soapAction(r)
 	svc := "urn:schemas-upnp-org:service:ConnectionManager:1"
-	if action == "GetProtocolInfo" {
+	switch action {
+	case "GetProtocolInfo":
 		sink := strings.Join([]string{
 			"http-get:*:audio/mpeg:*",
 			"http-get:*:audio/mp3:*",
@@ -377,9 +570,11 @@ func (b *Bridge) handleCM(w http.ResponseWriter, r *http.Request) {
 			"http-get:*:application/ogg:*",
 		}, ",")
 		soapResp(w, svc, action, "<Source></Source><Sink>"+sink+"</Sink>")
-		return
+	case "GetCurrentConnectionIDs":
+		soapResp(w, svc, action, "<ConnectionIDs>0</ConnectionIDs>")
+	default:
+		soapResp(w, svc, action, "")
 	}
-	soapResp(w, svc, action, "")
 }
 
 func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
@@ -409,10 +604,20 @@ func (b *Bridge) location() string {
 func (b *Bridge) sendNotify(conn *net.UDPConn, target *net.UDPAddr, nts string) {
 	loc := b.location()
 	for _, t := range b.ssdpTargets() {
-		msg := fmt.Sprintf("NOTIFY * HTTP/1.1\r\nHOST: %s\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: %s\r\nNT: %s\r\nNTS: %s\r\nSERVER: Linux/4.19 UPnP/1.0 EchoAudioHub/1.2\r\nUSN: %s\r\n\r\n",
-			ssdpAddr, loc, t.nt, nts, t.usn)
+		msg := fmt.Sprintf("NOTIFY * HTTP/1.1\r\nHOST: %s\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: %s\r\nNT: %s\r\nNTS: %s\r\nSERVER: Linux/4.19 UPnP/1.0 EchoAudioHub/1.2\r\nUSN: %s\r\nBOOTID.UPNP.ORG: %d\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n",
+			ssdpAddr, loc, t.nt, nts, t.usn, b.bootID)
 		_, _ = conn.WriteToUDP([]byte(msg), target)
 	}
+}
+
+func (b *Bridge) logSearch(peer, st string) {
+	b.seenMu.Lock()
+	defer b.seenMu.Unlock()
+	if prev, ok := b.lastSeen[peer]; ok && time.Since(prev) < 60*time.Second {
+		return
+	}
+	b.lastSeen[peer] = time.Now()
+	log.Printf("ssdp: M-SEARCH from %s (ST=%s)", peer, st)
 }
 
 func (b *Bridge) runSSDP(stop <-chan struct{}) {
@@ -421,7 +626,13 @@ func (b *Bridge) runSSDP(stop <-chan struct{}) {
 		log.Printf("ssdp resolve error: %v", err)
 		return
 	}
-	conn, err := net.ListenMulticastUDP("udp4", nil, maddr)
+	ifc := ifaceForIP(b.ip)
+	if ifc != nil {
+		log.Printf("ssdp: binding multicast to %s (%s)", ifc.Name, b.ip)
+	} else {
+		log.Printf("ssdp: interface for %s not found, using default", b.ip)
+	}
+	conn, err := net.ListenMulticastUDP("udp4", ifc, maddr)
 	if err != nil {
 		log.Printf("ssdp multicast listen error: %v", err)
 		return
@@ -449,12 +660,17 @@ func (b *Bridge) runSSDP(stop <-chan struct{}) {
 			}
 			loc := b.location()
 			date := time.Now().UTC().Format(http.TimeFormat)
+			matched := false
 			for _, t := range b.ssdpTargets() {
 				if st == "ssdp:all" || st == t.nt {
-					resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: %s\r\nEXT:\r\nLOCATION: %s\r\nSERVER: Linux/4.19 UPnP/1.0 EchoAudioHub/1.2\r\nST: %s\r\nUSN: %s\r\n\r\n",
-						date, loc, t.nt, t.usn)
+					matched = true
+					resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: %s\r\nEXT:\r\nLOCATION: %s\r\nSERVER: Linux/4.19 UPnP/1.0 EchoAudioHub/1.2\r\nST: %s\r\nUSN: %s\r\nBOOTID.UPNP.ORG: %d\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n",
+						date, loc, t.nt, t.usn, b.bootID)
 					_, _ = conn.WriteToUDP([]byte(resp), raddr)
 				}
+			}
+			if matched {
+				b.logSearch(raddr.IP.String(), st)
 			}
 		}
 	}()
@@ -481,12 +697,14 @@ func main() {
 
 	ip := localIPv4()
 	b := &Bridge{
-		name:    *name,
-		uuid:    makeUUID(*name),
-		ip:      ip,
-		port:    *port,
-		mpdAddr: *mpdAddr,
-		lastVol: 60,
+		name:     *name,
+		uuid:     makeUUID(*name),
+		ip:       ip,
+		port:     *port,
+		mpdAddr:  *mpdAddr,
+		bootID:   time.Now().Unix(),
+		lastVol:  60,
+		lastSeen: make(map[string]time.Time),
 	}
 
 	mux := http.NewServeMux()
@@ -516,7 +734,7 @@ func main() {
 
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", *port), Handler: mux}
 	go func() {
-		log.Printf("dlna_bridge: %q (DLNA) at %s -> mpd %s", b.name, b.location(), b.mpdAddr)
+		log.Printf("dlna_bridge: %q at %s -> mpd %s", b.friendlyName(), b.location(), b.mpdAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http error: %v", err)
 		}
