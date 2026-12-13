@@ -16,7 +16,6 @@ env:
   OPENSSL_VER: 3.3.2
   POPT_VER: 1.19
   LIBCONFIG_VER: 1.7.3
-  OGG_VER: 1.3.5
   FLAC_VER: 1.4.3
   SHAIRPORT_VER: 4.3.7
   SNAPCAST_VER: 0.31.0
@@ -169,16 +168,7 @@ jobs:
           "$TC_GCC" --version
           ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
           mkdir -p /tmp/src
-      - name: Build static libogg
-        run: |
-          cd /tmp/src
-          curl -fsSL "https://downloads.xiph.org/releases/ogg/libogg-${OGG_VER}.tar.xz" | tar -xJ
-          cd "libogg-${OGG_VER}"
-          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC" \
-          ./configure --host="$TC_PREFIX" --prefix=/opt/arm-sysroot --enable-static --disable-shared
-          make -j"$(nproc)"
-          make install
-      - name: Build static libflac
+      - name: Build static libflac (no Ogg needed for Snapcast FLAC frames)
         run: |
           cd /tmp/src
           curl -fsSL "https://downloads.xiph.org/releases/flac/flac-${FLAC_VER}.tar.xz" | tar -xJ
@@ -197,7 +187,7 @@ jobs:
             -DBUILD_TESTING=OFF \
             -DBUILD_DOCS=OFF \
             -DINSTALL_MANPAGES=OFF \
-            -DWITH_OGG=ON
+            -DWITH_OGG=OFF
           cmake --build build -j"$(nproc)"
           cmake --install build
       - name: Build static snapclient (FLAC + file/pipe PCM)
@@ -284,5 +274,5 @@ jobs:
           name: Echo Audio Hub Magisk ${{ env.MODULE_VERSION }}
           files: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}.zip
           body: |
-            - `snapclient` v0.31.0 rebuilt with static `libogg` + `libflac` (plays Music Assistant's default `flac` Snapcast stream!)
+            - `snapclient` v0.31.0 rebuilt with static `libflac` (`WITH_OGG=OFF`, plays Music Assistant's default `flac` Snapcast stream!)
             - Baked `shairport-sync.conf` metadata fix, clean supervisor PID tracking, and `--hostID` into `service.sh`
