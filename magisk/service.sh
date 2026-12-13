@@ -40,6 +40,19 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
     sleep 2
 done
 
+# Ensure static musl binaries (mpd/curl) can resolve DNS on Android
+if [ ! -f /etc/resolv.conf ]; then
+    cat > "$DATA_DIR/resolv.conf" <<'EOF'
+nameserver 1.1.1.1
+nameserver 192.168.68.1
+EOF
+    mkdir -p "$MODDIR/system/etc"
+    cp "$DATA_DIR/resolv.conf" "$MODDIR/system/etc/resolv.conf"
+    chmod 644 "$MODDIR/system/etc/resolv.conf"
+    mount -o rw,remount / 2>/dev/null || mount -o rw,remount /system 2>/dev/null || true
+    ln -s "$DATA_DIR/resolv.conf" /etc/resolv.conf 2>/dev/null || cp "$DATA_DIR/resolv.conf" /etc/resolv.conf 2>/dev/null || true
+fi
+
 for f in "$AIRPLAY_FIFO" "$SNAPCAST_FIFO" "$MPD_FIFO"; do
     if [ ! -p "$f" ]; then
         rm -f "$f"
@@ -86,7 +99,7 @@ fi
 if [ ! -f "$SHAIRPORT_CONF" ]; then
     cat > "$SHAIRPORT_CONF" <<EOF
 general = {
-    name = "${DEVICE_NAME}";
+    name = "${DEVICE_NAME} (AirPlay)";
     interpolation = "basic";
     output_backend = "pipe";
     mdns_backend = "tinysvcmdns";
@@ -111,7 +124,7 @@ sessioncontrol = {
     session_timeout = 120;
 };
 EOF
-    log "Wrote default shairport-sync.conf for ${DEVICE_NAME}"
+    log "Wrote default shairport-sync.conf for ${DEVICE_NAME} (AirPlay)"
 fi
 
 if [ ! -f "$MPD_CONF" ]; then
@@ -125,15 +138,20 @@ bind_to_address      "0.0.0.0"
 port                 "${MPD_PORT:-6600}"
 auto_update          "no"
 restore_paused       "yes"
+input {
+    plugin           "curl"
+    verify_peer      "no"
+    verify_host      "no"
+}
 audio_output {
     type             "fifo"
-    name             "${DEVICE_NAME} Mixer FIFO"
+    name             "${DEVICE_NAME} (MPD) FIFO"
     path             "${MPD_FIFO}"
     format           "44100:16:2"
     mixer_type       "software"
 }
 EOF
-    log "Wrote default mpd.conf for ${DEVICE_NAME}"
+    log "Wrote default mpd.conf for ${DEVICE_NAME} (MPD)"
 fi
 
 # 1. Start multi-FIFO AAudio mixer
@@ -154,7 +172,7 @@ sleep 1
 if [ "${ENABLE_AIRPLAY:-1}" = "1" ] && [ -x "$MODDIR/bin/shairport-sync" ]; then
     (
         while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
-            log "Starting shairport-sync (AirPlay: ${DEVICE_NAME})"
+            log "Starting shairport-sync (${DEVICE_NAME} (AirPlay))"
             "$MODDIR/bin/shairport-sync" -c "$SHAIRPORT_CONF" >> "$LOG_PATH" 2>&1
             rc=$?
             log "shairport-sync exited (rc=$rc); restarting in 5s"
@@ -204,7 +222,7 @@ if [ "${ENABLE_DLNA:-1}" = "1" ] && [ -x "$MODDIR/bin/dlna_bridge" ]; then
     sleep 1
     (
         while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
-            log "Starting dlna_bridge (${DEVICE_NAME} DLNA, port ${DLNA_PORT:-49152})"
+            log "Starting dlna_bridge (${DEVICE_NAME} (DLNA), port ${DLNA_PORT:-49152})"
             "$MODDIR/bin/dlna_bridge" \
                 -name "$DEVICE_NAME" \
                 -port "${DLNA_PORT:-49152}" \
