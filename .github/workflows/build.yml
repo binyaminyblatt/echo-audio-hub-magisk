@@ -295,6 +295,15 @@ jobs:
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
           ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
+          mkdir -p /opt/arm-sysroot/lib/pkgconfig
+          cat > /opt/arm-sysroot/lib/pkgconfig/boost.pc <<'BPC'
+          prefix=/opt/arm-sysroot
+          includedir=${prefix}/include
+          Name: Boost
+          Description: Header-only Boost
+          Version: 1.83.0
+          Cflags: -I${includedir}
+          BPC
           mkdir -p /tmp/src
       - name: Build static libogg, libvorbis, libflac, libmpg123, libcurl, fmt
         run: |
