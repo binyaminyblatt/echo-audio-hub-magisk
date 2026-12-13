@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  MODULE_VERSION: v1.1.0
+  MODULE_VERSION: v1.2.0
   ANDROID_API: "30"
   BOOTLIN_URL: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2025.08-1.tar.xz"
   BOOTLIN_FALLBACK: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.05-1.tar.xz"
@@ -17,6 +17,12 @@ env:
   POPT_VER: 1.19
   LIBCONFIG_VER: 1.7.3
   FLAC_VER: 1.4.3
+  OGG_VER: 1.3.5
+  VORBIS_VER: 1.3.7
+  MPG123_VER: 1.32.10
+  CURL_VER: 8.11.1
+  FMT_VER: 11.0.2
+  MPD_VER: 0.23.16
   SHAIRPORT_VER: 4.3.7
   SNAPCAST_VER: 0.31.0
 
@@ -42,6 +48,25 @@ jobs:
         with:
           name: bin-mixer
           path: dist/bin/aaudio_mixer
+
+  build-dlna:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build static pure-Go dlna_bridge (linux/arm GOARM=7)
+        run: |
+          mkdir -p dist/bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
+            go build -trimpath -ldflags="-s -w" -o dist/bin/dlna_bridge dlna_bridge.go
+          file dist/bin/dlna_bridge
+          ls -lh dist/bin/dlna_bridge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-dlna
+          path: dist/bin/dlna_bridge
 
   build-shairport:
     runs-on: ubuntu-latest
@@ -79,7 +104,7 @@ jobs:
             -static -O2
           make -j"$(nproc)" build_libs
           make install_dev
-      - name: Upload static ARMv7 OpenSSL sysroot for snapclient
+      - name: Upload static ARMv7 OpenSSL sysroot
         uses: actions/upload-artifact@v4
         with:
           name: arm-openssl-sysroot
@@ -242,8 +267,184 @@ jobs:
           name: bin-snapclient
           path: dist/bin/snapclient
 
+  build-mpd:
+    needs: [build-shairport]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build meson curl xz-utils bzip2 file git libboost-dev pkg-config autoconf automake libtool
+      - name: Download static ARMv7 OpenSSL sysroot
+        uses: actions/download-artifact@v4
+        with:
+          name: arm-openssl-sysroot
+          path: /opt/arm-sysroot
+      - name: Setup Bootlin ARMv7 musl static toolchain
+        run: |
+          sudo mkdir -p /opt/toolchain
+          if ! curl -fsSL "$BOOTLIN_URL" -o /tmp/tc.tar.xz; then
+            curl -fsSL "$BOOTLIN_FALLBACK" -o /tmp/tc.tar.xz
+          fi
+          sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
+          rm -f /tmp/tc.tar.xz
+          echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
+          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v '\.br_real$' | head -n1)"
+          TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
+          echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
+          echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
+          "$TC_GCC" --version
+          ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
+          mkdir -p /tmp/src
+      - name: Build static libogg, libvorbis, libflac, libmpg123, libcurl, fmt
+        run: |
+          set -e
+          SYS=/opt/arm-sysroot
+          export PKG_CONFIG_LIBDIR="$SYS/lib/pkgconfig:$SYS/lib64/pkgconfig"
+
+          # libogg
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/ogg/libogg-${OGG_VER}.tar.xz" | tar -xJ
+          cd "libogg-${OGG_VER}"
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC" ./configure --host="$TC_PREFIX" --prefix="$SYS" --enable-static --disable-shared
+          make -j"$(nproc)" && make install
+
+          # libvorbis
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/vorbis/libvorbis-${VORBIS_VER}.tar.xz" | tar -xJ
+          cd "libvorbis-${VORBIS_VER}"
+          sed -i 's/-mno-ieee-fp//g' configure
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC -I$SYS/include" LDFLAGS="-L$SYS/lib" \
+            ./configure --host="$TC_PREFIX" --prefix="$SYS" --with-ogg="$SYS" --enable-static --disable-shared
+          make -j"$(nproc)" && make install
+
+          # libflac
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/flac/flac-${FLAC_VER}.tar.xz" | tar -xJ
+          cd "flac-${FLAC_VER}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+            -DCMAKE_C_COMPILER="${TC_PREFIX}-gcc" \
+            -DCMAKE_INSTALL_PREFIX="$SYS" -DCMAKE_FIND_ROOT_PATH="$SYS" \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF \
+            -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF -DINSTALL_MANPAGES=OFF -DWITH_OGG=OFF
+          cmake --build build -j"$(nproc)" && cmake --install build
+
+          # libmpg123
+          cd /tmp/src
+          curl -fsSL "https://downloads.sourceforge.net/project/mpg123/mpg123/${MPG123_VER}/mpg123-${MPG123_VER}.tar.bz2" | tar -xj
+          cd "mpg123-${MPG123_VER}"
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC" \
+            ./configure --host="$TC_PREFIX" --prefix="$SYS" --enable-static --disable-shared --with-cpu=generic_fpu --with-audio=dummy
+          make -j"$(nproc)" && make install
+
+          # libcurl (HTTP/HTTPS streaming via OpenSSL)
+          cd /tmp/src
+          curl -fsSL "https://curl.se/download/curl-${CURL_VER}.tar.xz" | tar -xJ
+          cd "curl-${CURL_VER}"
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC" LDFLAGS="-L$SYS/lib -L$SYS/lib64" \
+            PKG_CONFIG_LIBDIR="$SYS/lib/pkgconfig:$SYS/lib64/pkgconfig" \
+            ./configure --host="$TC_PREFIX" --prefix="$SYS" \
+              --enable-static --disable-shared --with-openssl="$SYS" \
+              --disable-ldap --disable-ldaps --disable-manual --disable-docs \
+              --without-libpsl --without-zstd --without-brotli --without-nghttp2 \
+              --without-libidn2 --without-zlib
+          make -j"$(nproc)" && make install
+
+          # fmt
+          cd /tmp/src
+          curl -fsSL "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VER}.tar.gz" | tar -xz
+          cd "fmt-${FMT_VER}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+            -DCMAKE_CXX_COMPILER="${TC_PREFIX}-g++" \
+            -DCMAKE_INSTALL_PREFIX="$SYS" \
+            -DFMT_TEST=OFF -DFMT_DOC=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build build -j"$(nproc)" && cmake --install build
+      - name: Build static MPD (fifo + curl + mpg123 + flac + vorbis)
+        run: |
+          cd /tmp/src
+          git clone --depth 1 --branch "v${MPD_VER}" https://github.com/MusicPlayerDaemon/MPD.git
+          cd MPD
+          cat > /tmp/meson-cross.txt <<EOF
+          [binaries]
+          c = '/opt/toolchain/bin/${TC_PREFIX}-gcc'
+          cpp = '/opt/toolchain/bin/${TC_PREFIX}-g++'
+          ar = '/opt/toolchain/bin/${TC_PREFIX}-ar'
+          strip = '/opt/toolchain/bin/${TC_PREFIX}-strip'
+          pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-O2', '-I/opt/arm-sysroot/include']
+          cpp_args = ['-O2', '-I/opt/arm-sysroot/include']
+          c_link_args = ['-static', '-L/opt/arm-sysroot/lib', '-L/opt/arm-sysroot/lib64']
+          cpp_link_args = ['-static', '-L/opt/arm-sysroot/lib', '-L/opt/arm-sysroot/lib64']
+
+          [properties]
+          pkg_config_libdir = '/opt/arm-sysroot/lib/pkgconfig:/opt/arm-sysroot/lib64/pkgconfig'
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'arm'
+          cpu = 'armv7l'
+          endian = 'little'
+          EOF
+
+          meson setup build --cross-file /tmp/meson-cross.txt \
+            -Dbuildtype=release \
+            -Ddocumentation=disabled \
+            -Dhtml_manual=false \
+            -Dmanpages=false \
+            -Dtest=false \
+            -Dsystemd=disabled \
+            -Dsyslog=disabled \
+            -Dzeroconf=disabled \
+            -Dupnp=disabled \
+            -Ddatabase=true \
+            -Dfifo=true \
+            -Dcurl=enabled \
+            -Dmpg123=enabled \
+            -Dflac=enabled \
+            -Dvorbis=enabled \
+            -Dalsa=disabled \
+            -Dpulse=disabled \
+            -Dpipewire=disabled \
+            -Djack=disabled \
+            -Dopenal=disabled \
+            -Doss=disabled \
+            -Dshout=disabled \
+            -Dsndio=disabled \
+            -Dffmpeg=disabled \
+            -Dopus=disabled \
+            -Dfaad=disabled \
+            -Dmad=disabled \
+            -Dsndfile=disabled \
+            -Dicu=disabled \
+            -Dsqlite=disabled \
+            -Dexpat=disabled \
+            -Dzlib=disabled \
+            -Dpcre=disabled \
+            -Ddbus=disabled \
+            -Did3tag=disabled \
+            -Dsoxr=disabled \
+            -Dlibsamplerate=disabled \
+            -Dwebdav=disabled \
+            -Dsnapcast=false \
+            -Dhttpd=false
+          ninja -C build -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/dist/bin"
+          cp build/mpd "$GITHUB_WORKSPACE/dist/bin/mpd"
+          "${TC_PREFIX}-strip" "$GITHUB_WORKSPACE/dist/bin/mpd"
+          file "$GITHUB_WORKSPACE/dist/bin/mpd"
+          ls -lh "$GITHUB_WORKSPACE/dist/bin/mpd"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-mpd
+          path: dist/bin/mpd
+
   package:
-    needs: [build-mixer, build-shairport, build-snapclient]
+    needs: [build-mixer, build-dlna, build-shairport, build-snapclient, build-mpd]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -255,10 +456,12 @@ jobs:
           mkdir -p pkg/bin
           cp magisk/module.prop magisk/service.sh magisk/customize.sh pkg/
           sed -i "s/^version=.*/version=${MODULE_VERSION}/" pkg/module.prop
-          sed -i "s/^versionCode=.*/versionCode=110/" pkg/module.prop
+          sed -i "s/^versionCode=.*/versionCode=120/" pkg/module.prop
           cp artifacts/bin-mixer/aaudio_mixer pkg/bin/
           cp artifacts/bin-shairport/shairport-sync pkg/bin/
           cp artifacts/bin-snapclient/snapclient pkg/bin/
+          cp artifacts/bin-mpd/mpd pkg/bin/
+          cp artifacts/bin-dlna/dlna_bridge pkg/bin/
           chmod 755 pkg/service.sh pkg/customize.sh pkg/bin/*
           ls -lh pkg/bin/
           cd pkg
@@ -274,5 +477,9 @@ jobs:
           name: Echo Audio Hub Magisk ${{ env.MODULE_VERSION }}
           files: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}.zip
           body: |
-            - `snapclient` v0.31.0 rebuilt with static `libflac` (`WITH_OGG=OFF`, plays Music Assistant's default `flac` Snapcast stream!)
-            - Baked `shairport-sync.conf` metadata fix, clean supervisor PID tracking, and `--hostID` into `service.sh`
+            Full 4-protocol universal native audio hub for Echo Show 5 2nd Gen (`cronos` / LineageOS 18.1 / `armeabi-v7a`):
+            - `aaudio_mixer` — multi-FIFO Android AAudio soft mixer (`AAUDIO_SHARING_MODE_SHARED`)
+            - `shairport-sync` 4.3.7 — AirPlay 1 + `tinysvcmdns`
+            - `snapclient` v0.31.0 — Snapcast FLAC (works with Music Assistant Snapserver!)
+            - `mpd` v${{ env.MPD_VER }} — static musl MPD (`fifo` + `curl` + `mpg123` + `flac` + `vorbis`)
+            - `dlna_bridge` — zero-dependency pure-Go UPnP/DLNA MediaRenderer bridge for MPD
