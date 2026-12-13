@@ -1,0 +1,202 @@
+name: Build Echo Audio Hub Magisk Module
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MODULE_VERSION: v1.0.0
+  ANDROID_API: "30"
+  OPENSSL_VER: 3.3.2
+  POPT_VER: 1.19
+  LIBCONFIG_VER: 1.7.3
+  SHAIRPORT_VER: 4.3.7
+  SNAPCAST_VER: 0.31.0
+
+jobs:
+  build-mixer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+      - name: Build aaudio_mixer (Android API 30 armeabi-v7a)
+        run: |
+          TOOLCHAIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p dist/bin
+          "$TOOLCHAIN/bin/armv7a-linux-androideabi${ANDROID_API}-clang" \
+            -O2 -Wall -Wextra -o dist/bin/aaudio_mixer aaudio_mixer.c -laaudio
+          "$TOOLCHAIN/bin/llvm-strip" dist/bin/aaudio_mixer
+          file dist/bin/aaudio_mixer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-mixer
+          path: dist/bin/aaudio_mixer
+
+  build-shairport:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config make curl xz-utils file git perl
+      - name: Setup ARMv7 musl static toolchain
+        run: |
+          curl -fsSL https://musl.cc/arm-linux-musleabihf-cross.tgz | tar -xz -C /opt
+          echo "/opt/arm-linux-musleabihf-cross/bin" >> "$GITHUB_PATH"
+          echo "SYSROOT=/opt/arm-sysroot" >> "$GITHUB_ENV"
+          mkdir -p /opt/arm-sysroot /tmp/src
+      - name: Build static OpenSSL (libcrypto)
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://www.openssl.org/source/openssl-${OPENSSL_VER}.tar.gz" | tar -xz
+          cd "openssl-${OPENSSL_VER}"
+          ./Configure linux-armv4 no-shared no-asm no-tests no-docs no-dso no-engine \
+            --prefix="$SYSROOT" \
+            --cross-compile-prefix=arm-linux-musleabihf- \
+            -static -O2
+          make -j"$(nproc)" build_libs
+          make install_dev
+      - name: Build static popt
+        run: |
+          cd /tmp/src
+          curl -fsSL "http://ftp.rpm.org/popt/releases/popt-1.x/popt-${POPT_VER}.tar.gz" | tar -xz
+          cd "popt-${POPT_VER}"
+          CC=arm-linux-musleabihf-gcc CFLAGS="-O2" LDFLAGS="-static" \
+          ./configure --host=arm-linux-musleabihf --prefix="$SYSROOT" \
+            --enable-static --disable-shared --disable-nls
+          make -j"$(nproc)"
+          make install
+      - name: Build static libconfig
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://github.com/hyperrealm/libconfig/archive/refs/tags/v${LIBCONFIG_VER}.tar.gz" | tar -xz
+          cd "libconfig-${LIBCONFIG_VER}"
+          autoreconf -fi
+          CC=arm-linux-musleabihf-gcc CFLAGS="-O2" LDFLAGS="-static" \
+          ./configure --host=arm-linux-musleabihf --prefix="$SYSROOT" \
+            --enable-static --disable-shared --disable-cxx --disable-examples --disable-tests
+          make -j"$(nproc)"
+          make install
+      - name: Build static shairport-sync (AirPlay 1 + tinysvcmdns + pipe)
+        run: |
+          cd /tmp/src
+          git clone --depth 1 --branch "${SHAIRPORT_VER}" https://github.com/mikebrady/shairport-sync.git
+          cd shairport-sync
+          autoreconf -fi
+          CC=arm-linux-musleabihf-gcc \
+          PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig:$SYSROOT/lib64/pkgconfig" \
+          CFLAGS="-O2 -I$SYSROOT/include" \
+          LDFLAGS="-static -L$SYSROOT/lib -L$SYSROOT/lib64" \
+          LIBS="-lssl -lcrypto -latomic -lpthread -lm" \
+          ./configure \
+            --host=arm-linux-musleabihf \
+            --prefix="$SYSROOT" \
+            --with-pipe \
+            --with-tinysvcmdns \
+            --with-ssl=openssl \
+            --with-metadata \
+            --without-configfiles \
+            --without-alsa \
+            --without-pulseaudio \
+            --without-avahi \
+            --without-soxr
+          make -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/dist/bin"
+          cp shairport-sync "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
+          arm-linux-musleabihf-strip "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
+          file "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
+          ls -lh "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-shairport
+          path: dist/bin/shairport-sync
+
+  build-snapclient:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl xz-utils file git
+      - name: Setup ARMv7 musl static toolchain
+        run: |
+          curl -fsSL https://musl.cc/arm-linux-musleabihf-cross.tgz | tar -xz -C /opt
+          echo "/opt/arm-linux-musleabihf-cross/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/src
+      - name: Build static snapclient (file/pipe PCM only)
+        run: |
+          cd /tmp/src
+          git clone --depth 1 --branch "v${SNAPCAST_VER}" https://github.com/badaix/snapcast.git
+          cd snapcast
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+            -DCMAKE_C_COMPILER=arm-linux-musleabihf-gcc \
+            -DCMAKE_CXX_COMPILER=arm-linux-musleabihf-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-static" \
+            -DBUILD_SERVER=OFF \
+            -DBUILD_CLIENT=ON \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_WITH_ALSA=OFF \
+            -DBUILD_WITH_PULSE=OFF \
+            -DBUILD_WITH_PIPEWIRE=OFF \
+            -DBUILD_WITH_AVAHI=OFF \
+            -DBUILD_WITH_SSL=OFF \
+            -DBUILD_WITH_OPUS=OFF \
+            -DBUILD_WITH_FLAC=OFF \
+            -DBUILD_WITH_VORBIS=OFF \
+            -DBUILD_WITH_EXPAT=OFF
+          cmake --build build -j"$(nproc)" --target snapclient
+          mkdir -p "$GITHUB_WORKSPACE/dist/bin"
+          cp build/bin/snapclient "$GITHUB_WORKSPACE/dist/bin/snapclient"
+          arm-linux-musleabihf-strip "$GITHUB_WORKSPACE/dist/bin/snapclient"
+          file "$GITHUB_WORKSPACE/dist/bin/snapclient"
+          ls -lh "$GITHUB_WORKSPACE/dist/bin/snapclient"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-snapclient
+          path: dist/bin/snapclient
+
+  package:
+    needs: [build-mixer, build-shairport, build-snapclient]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package Magisk module zip
+        run: |
+          mkdir -p pkg/bin
+          cp magisk/module.prop magisk/service.sh magisk/customize.sh pkg/
+          cp artifacts/bin-mixer/aaudio_mixer pkg/bin/
+          cp artifacts/bin-shairport/shairport-sync pkg/bin/
+          cp artifacts/bin-snapclient/snapclient pkg/bin/
+          chmod 755 pkg/service.sh pkg/customize.sh pkg/bin/*
+          ls -lh pkg/bin/
+          cd pkg
+          zip -r9 "$GITHUB_WORKSPACE/echo_audio_hub-magisk-${MODULE_VERSION}.zip" .
+          ls -lh "$GITHUB_WORKSPACE/echo_audio_hub-magisk-${MODULE_VERSION}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}
+          path: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.MODULE_VERSION }}
+          name: Echo Audio Hub Magisk ${{ env.MODULE_VERSION }}
+          files: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}.zip
+          body: |
+            Universal native no-APK Magisk module for Echo Show 5 2nd Gen (`cronos` / LineageOS 18.1 / `armeabi-v7a`):
+            - `aaudio_mixer` — multi-FIFO soft mixer outputting to Android AAudio (`AAUDIO_SHARING_MODE_SHARED`)
+            - `shairport-sync` ${{ env.SHAIRPORT_VER }} — static musl AirPlay 1 receiver (`tinysvcmdns` + `pipe`)
+            - `snapclient` v${{ env.SNAPCAST_VER }} — static musl Snapcast multi-room client (`file` PCM output)
