@@ -11,8 +11,8 @@ permissions:
 env:
   MODULE_VERSION: v1.0.0
   ANDROID_API: "30"
-  BOOTLIN_URL: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.11-1.tar.xz"
-  BOOTLIN_BZ2: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.11-1.tar.bz2"
+  BOOTLIN_URL: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2025.08-1.tar.xz"
+  BOOTLIN_FALLBACK: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.05-1.tar.xz"
   OPENSSL_VER: 3.3.2
   POPT_VER: 1.19
   LIBCONFIG_VER: 1.7.3
@@ -52,13 +52,11 @@ jobs:
       - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
           sudo mkdir -p /opt/toolchain
-          if curl -fsSL "$BOOTLIN_URL" -o /tmp/tc.tar.xz; then
-            sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
-          else
-            curl -fsSL "$BOOTLIN_BZ2" -o /tmp/tc.tar.bz2
-            sudo tar -xj -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.bz2
+          if ! curl -fsSL "$BOOTLIN_URL" -o /tmp/tc.tar.xz; then
+            curl -fsSL "$BOOTLIN_FALLBACK" -o /tmp/tc.tar.xz
           fi
-          rm -f /tmp/tc.tar.xz /tmp/tc.tar.bz2
+          sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
+          rm -f /tmp/tc.tar.xz
           echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
           TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
           TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
@@ -145,13 +143,11 @@ jobs:
       - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
           sudo mkdir -p /opt/toolchain
-          if curl -fsSL "$BOOTLIN_URL" -o /tmp/tc.tar.xz; then
-            sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
-          else
-            curl -fsSL "$BOOTLIN_BZ2" -o /tmp/tc.tar.bz2
-            sudo tar -xj -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.bz2
+          if ! curl -fsSL "$BOOTLIN_URL" -o /tmp/tc.tar.xz; then
+            curl -fsSL "$BOOTLIN_FALLBACK" -o /tmp/tc.tar.xz
           fi
-          rm -f /tmp/tc.tar.xz /tmp/tc.tar.bz2
+          sudo tar -xJ -C /opt/toolchain --strip-components=1 -f /tmp/tc.tar.xz
+          rm -f /tmp/tc.tar.xz
           echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
           TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
           TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
