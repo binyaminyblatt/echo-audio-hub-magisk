@@ -11,6 +11,7 @@ permissions:
 env:
   MODULE_VERSION: v1.0.0
   ANDROID_API: "30"
+  BOOTLIN_URL: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.11-1.tar.xz"
   OPENSSL_VER: 3.3.2
   POPT_VER: 1.19
   LIBCONFIG_VER: 1.7.3
@@ -46,13 +47,21 @@ jobs:
       - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y autoconf automake libtool pkg-config make curl xz-utils file git perl
-      - name: Setup ARMv7 musl static toolchain
+          sudo apt-get install -y autoconf automake libtool pkg-config make curl xz-utils bzip2 file git perl
+      - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
-          curl -fsSL https://musl.cc/arm-linux-musleabihf-cross.tgz | tar -xz -C /opt
-          echo "/opt/arm-linux-musleabihf-cross/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /opt/toolchain
+          curl -fsSL "$BOOTLIN_URL" | sudo tar -xJ -C /opt/toolchain --strip-components=1
+          echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
+          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
+          TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
+          echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
+          echo "TC_HOST=${TC_PREFIX}" >> "$GITHUB_ENV"
           echo "SYSROOT=/opt/arm-sysroot" >> "$GITHUB_ENV"
-          mkdir -p /opt/arm-sysroot /tmp/src
+          echo "Detected prefix: $TC_PREFIX"
+          "$TC_GCC" --version
+          sudo mkdir -p /opt/arm-sysroot && sudo chown "$(id -u):$(id -g)" /opt/arm-sysroot
+          mkdir -p /tmp/src
       - name: Build static OpenSSL (libcrypto)
         run: |
           cd /tmp/src
@@ -60,7 +69,7 @@ jobs:
           cd "openssl-${OPENSSL_VER}"
           ./Configure linux-armv4 no-shared no-asm no-tests no-docs no-dso no-engine \
             --prefix="$SYSROOT" \
-            --cross-compile-prefix=arm-linux-musleabihf- \
+            --cross-compile-prefix="${TC_PREFIX}-" \
             -static -O2
           make -j"$(nproc)" build_libs
           make install_dev
@@ -69,8 +78,8 @@ jobs:
           cd /tmp/src
           curl -fsSL "http://ftp.rpm.org/popt/releases/popt-1.x/popt-${POPT_VER}.tar.gz" | tar -xz
           cd "popt-${POPT_VER}"
-          CC=arm-linux-musleabihf-gcc CFLAGS="-O2" LDFLAGS="-static" \
-          ./configure --host=arm-linux-musleabihf --prefix="$SYSROOT" \
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2" LDFLAGS="-static" \
+          ./configure --host="$TC_HOST" --prefix="$SYSROOT" \
             --enable-static --disable-shared --disable-nls
           make -j"$(nproc)"
           make install
@@ -80,8 +89,8 @@ jobs:
           curl -fsSL "https://github.com/hyperrealm/libconfig/archive/refs/tags/v${LIBCONFIG_VER}.tar.gz" | tar -xz
           cd "libconfig-${LIBCONFIG_VER}"
           autoreconf -fi
-          CC=arm-linux-musleabihf-gcc CFLAGS="-O2" LDFLAGS="-static" \
-          ./configure --host=arm-linux-musleabihf --prefix="$SYSROOT" \
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2" LDFLAGS="-static" \
+          ./configure --host="$TC_HOST" --prefix="$SYSROOT" \
             --enable-static --disable-shared --disable-cxx --disable-examples --disable-tests
           make -j"$(nproc)"
           make install
@@ -91,13 +100,13 @@ jobs:
           git clone --depth 1 --branch "${SHAIRPORT_VER}" https://github.com/mikebrady/shairport-sync.git
           cd shairport-sync
           autoreconf -fi
-          CC=arm-linux-musleabihf-gcc \
+          CC="${TC_PREFIX}-gcc" \
           PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig:$SYSROOT/lib64/pkgconfig" \
           CFLAGS="-O2 -I$SYSROOT/include" \
           LDFLAGS="-static -L$SYSROOT/lib -L$SYSROOT/lib64" \
           LIBS="-lssl -lcrypto -latomic -lpthread -lm" \
           ./configure \
-            --host=arm-linux-musleabihf \
+            --host="$TC_HOST" \
             --prefix="$SYSROOT" \
             --with-pipe \
             --with-tinysvcmdns \
@@ -111,7 +120,7 @@ jobs:
           make -j"$(nproc)"
           mkdir -p "$GITHUB_WORKSPACE/dist/bin"
           cp shairport-sync "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
-          arm-linux-musleabihf-strip "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
+          "${TC_PREFIX}-strip" "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
           file "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
           ls -lh "$GITHUB_WORKSPACE/dist/bin/shairport-sync"
       - uses: actions/upload-artifact@v4
@@ -125,11 +134,17 @@ jobs:
       - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl xz-utils file git
-      - name: Setup ARMv7 musl static toolchain
+          sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git
+      - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
-          curl -fsSL https://musl.cc/arm-linux-musleabihf-cross.tgz | tar -xz -C /opt
-          echo "/opt/arm-linux-musleabihf-cross/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /opt/toolchain
+          curl -fsSL "$BOOTLIN_URL" | sudo tar -xJ -C /opt/toolchain --strip-components=1
+          echo "/opt/toolchain/bin" >> "$GITHUB_PATH"
+          TC_GCC="$(ls /opt/toolchain/bin/*-gcc | grep -v 'cc$' | head -n1)"
+          TC_PREFIX="$(basename "${TC_GCC%-gcc}")"
+          echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
+          echo "Detected prefix: $TC_PREFIX"
+          "$TC_GCC" --version
           mkdir -p /tmp/src
       - name: Build static snapclient (file/pipe PCM only)
         run: |
@@ -139,8 +154,8 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=armv7l \
-            -DCMAKE_C_COMPILER=arm-linux-musleabihf-gcc \
-            -DCMAKE_CXX_COMPILER=arm-linux-musleabihf-g++ \
+            -DCMAKE_C_COMPILER="${TC_PREFIX}-gcc" \
+            -DCMAKE_CXX_COMPILER="${TC_PREFIX}-g++" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-static" \
             -DBUILD_SERVER=OFF \
@@ -158,7 +173,7 @@ jobs:
           cmake --build build -j"$(nproc)" --target snapclient
           mkdir -p "$GITHUB_WORKSPACE/dist/bin"
           cp build/bin/snapclient "$GITHUB_WORKSPACE/dist/bin/snapclient"
-          arm-linux-musleabihf-strip "$GITHUB_WORKSPACE/dist/bin/snapclient"
+          "${TC_PREFIX}-strip" "$GITHUB_WORKSPACE/dist/bin/snapclient"
           file "$GITHUB_WORKSPACE/dist/bin/snapclient"
           ls -lh "$GITHUB_WORKSPACE/dist/bin/snapclient"
       - uses: actions/upload-artifact@v4
