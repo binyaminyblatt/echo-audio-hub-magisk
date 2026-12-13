@@ -9,13 +9,15 @@ permissions:
   contents: write
 
 env:
-  MODULE_VERSION: v1.0.0
+  MODULE_VERSION: v1.1.0
   ANDROID_API: "30"
   BOOTLIN_URL: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2025.08-1.tar.xz"
   BOOTLIN_FALLBACK: "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.05-1.tar.xz"
   OPENSSL_VER: 3.3.2
   POPT_VER: 1.19
   LIBCONFIG_VER: 1.7.3
+  OGG_VER: 1.3.5
+  FLAC_VER: 1.4.3
   SHAIRPORT_VER: 4.3.7
   SNAPCAST_VER: 0.31.0
 
@@ -145,7 +147,7 @@ jobs:
       - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git libboost-dev
+          sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git libboost-dev pkg-config autoconf automake libtool
       - name: Download static ARMv7 OpenSSL sysroot
         uses: actions/download-artifact@v4
         with:
@@ -165,16 +167,45 @@ jobs:
           echo "TC_PREFIX=$TC_PREFIX" >> "$GITHUB_ENV"
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
-          # Symlink header-only Boost into /opt/arm-sysroot/include so cross-gcc never sees x86_64 /usr/include
           ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
           mkdir -p /tmp/src
-      - name: Build static snapclient (file/pipe PCM only)
+      - name: Build static libogg
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/ogg/libogg-${OGG_VER}.tar.xz" | tar -xJ
+          cd "libogg-${OGG_VER}"
+          CC="${TC_PREFIX}-gcc" CFLAGS="-O2 -fPIC" \
+          ./configure --host="$TC_PREFIX" --prefix=/opt/arm-sysroot --enable-static --disable-shared
+          make -j"$(nproc)"
+          make install
+      - name: Build static libflac
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.xiph.org/releases/flac/flac-${FLAC_VER}.tar.xz" | tar -xJ
+          cd "flac-${FLAC_VER}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+            -DCMAKE_C_COMPILER="${TC_PREFIX}-gcc" \
+            -DCMAKE_INSTALL_PREFIX=/opt/arm-sysroot \
+            -DCMAKE_FIND_ROOT_PATH=/opt/arm-sysroot \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_CXXLIBS=OFF \
+            -DBUILD_PROGRAMS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_DOCS=OFF \
+            -DINSTALL_MANPAGES=OFF \
+            -DWITH_OGG=ON
+          cmake --build build -j"$(nproc)"
+          cmake --install build
+      - name: Build static snapclient (FLAC + file/pipe PCM)
         run: |
           cd /tmp/src
           git clone --depth 1 --branch "v${SNAPCAST_VER}" https://github.com/badaix/snapcast.git
           cd snapcast
           sed -i 's/pkg_search_module(ALSA REQUIRED alsa)/pkg_search_module(ALSA alsa)/' CMakeLists.txt
-          # Boost 1.90 removed boost::process v1 from <boost/process.hpp>; switch player.cpp to v1 namespace
           sed -i \
             -e 's|<boost/process\.hpp>|<boost/process/v1.hpp>|g' \
             -e 's|<boost/process/child\.hpp>|<boost/process/v1/child.hpp>|g' \
@@ -185,13 +216,14 @@ jobs:
             client/player/player.cpp
           LIB_DIR="/opt/arm-sysroot/lib"
           [ -f /opt/arm-sysroot/lib64/libcrypto.a ] && LIB_DIR="/opt/arm-sysroot/lib64"
+          export PKG_CONFIG_LIBDIR="/opt/arm-sysroot/lib/pkgconfig:/opt/arm-sysroot/lib64/pkgconfig"
           cmake -S . -B build -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=armv7l \
             -DCMAKE_C_COMPILER="${TC_PREFIX}-gcc" \
             -DCMAKE_CXX_COMPILER="${TC_PREFIX}-g++" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_EXE_LINKER_FLAGS="-static" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static -L/opt/arm-sysroot/lib -L/opt/arm-sysroot/lib64" \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
             -DOPENSSL_INCLUDE_DIR=/opt/arm-sysroot/include \
@@ -205,7 +237,7 @@ jobs:
             -DBUILD_WITH_PULSE=OFF \
             -DBUILD_WITH_AVAHI=OFF \
             -DBUILD_WITH_OPUS=OFF \
-            -DBUILD_WITH_FLAC=OFF \
+            -DBUILD_WITH_FLAC=ON \
             -DBUILD_WITH_VORBIS=OFF \
             -DBUILD_WITH_TREMOR=OFF \
             -DBUILD_WITH_EXPAT=OFF
@@ -232,6 +264,8 @@ jobs:
         run: |
           mkdir -p pkg/bin
           cp magisk/module.prop magisk/service.sh magisk/customize.sh pkg/
+          sed -i "s/^version=.*/version=${MODULE_VERSION}/" pkg/module.prop
+          sed -i "s/^versionCode=.*/versionCode=110/" pkg/module.prop
           cp artifacts/bin-mixer/aaudio_mixer pkg/bin/
           cp artifacts/bin-shairport/shairport-sync pkg/bin/
           cp artifacts/bin-snapclient/snapclient pkg/bin/
@@ -250,7 +284,5 @@ jobs:
           name: Echo Audio Hub Magisk ${{ env.MODULE_VERSION }}
           files: echo_audio_hub-magisk-${{ env.MODULE_VERSION }}.zip
           body: |
-            Universal native no-APK Magisk module for Echo Show 5 2nd Gen (`cronos` / LineageOS 18.1 / `armeabi-v7a`):
-            - `aaudio_mixer` — multi-FIFO soft mixer outputting to Android AAudio (`AAUDIO_SHARING_MODE_SHARED`)
-            - `shairport-sync` ${{ env.SHAIRPORT_VER }} — static musl AirPlay 1 receiver (`tinysvcmdns` + `pipe`)
-            - `snapclient` v${{ env.SNAPCAST_VER }} — static musl Snapcast multi-room client (`file` PCM output)
+            - `snapclient` v0.31.0 rebuilt with static `libogg` + `libflac` (plays Music Assistant's default `flac` Snapcast stream!)
+            - Baked `shairport-sync.conf` metadata fix, clean supervisor PID tracking, and `--hostID` into `service.sh`
