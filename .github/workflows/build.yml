@@ -295,7 +295,6 @@ jobs:
           echo "Detected prefix: $TC_PREFIX ($TC_GCC)"
           "$TC_GCC" --version
           ln -sfn /usr/include/boost /opt/arm-sysroot/include/boost
-          sudo ln -sfn /usr/include/boost "/opt/toolchain/${TC_PREFIX}/sysroot/usr/include/boost"
           mkdir -p /tmp/src
       - name: Build static libogg, libvorbis, libflac, libmpg123, libcurl, fmt
         run: |
@@ -367,7 +366,9 @@ jobs:
           cd /tmp/src
           git clone --depth 1 --branch "v${MPD_VER}" https://github.com/MusicPlayerDaemon/MPD.git
           cd MPD
-          export BOOST_ROOT="/opt/toolchain/${TC_PREFIX}/sysroot/usr"
+          # Header-only Boost is already at /opt/arm-sysroot/include/boost; bypass meson's boost finder
+          sed -i "s|boost_dep = dependency('boost', version: '>= 1.58')|boost_dep = declare_dependency(compile_args: ['-I/opt/arm-sysroot/include'])|" meson.build
+          sed -i "s|if boost_dep.version() == '1.67'|if false|" meson.build
           cat > /tmp/meson-cross.txt <<EOF
           [binaries]
           c = '/opt/toolchain/bin/${TC_PREFIX}-gcc'
