@@ -1,6 +1,6 @@
 id=echo_audio_hub
 name=Echo Audio Hub
-version=v1.0.0
-versionCode=100
+version=v1.2.2
+versionCode=122
 author=binyaminyblatt
-description=Universal native audio receiver Magisk module for Echo Show 5 (cronos / LineageOS 18.1): aaudio_mixer + shairport-sync (AirPlay/tinysvcmdns) + snapclient (Snapcast). Zero APK, zero JVM, zero DRM.
+description=Universal native audio receiver Magisk module for Echo Show 5 (cronos / LineageOS 18.1): aaudio_mixer + shairport-sync (AirPlay/tinysvcmdns) + snapclient (Snapcast) + mpd + dlna_bridge. Zero APK, zero JVM, zero DRM.
