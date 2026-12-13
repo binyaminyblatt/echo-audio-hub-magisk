@@ -610,14 +610,14 @@ func (b *Bridge) sendNotify(conn *net.UDPConn, target *net.UDPAddr, nts string) 
 	}
 }
 
-func (b *Bridge) logSearch(peer, st string) {
+func (b *Bridge) logThrottled(key, msg string) {
 	b.seenMu.Lock()
 	defer b.seenMu.Unlock()
-	if prev, ok := b.lastSeen[peer]; ok && time.Since(prev) < 60*time.Second {
+	if prev, ok := b.lastSeen[key]; ok && time.Since(prev) < 60*time.Second {
 		return
 	}
-	b.lastSeen[peer] = time.Now()
-	log.Printf("ssdp: M-SEARCH from %s (ST=%s)", peer, st)
+	b.lastSeen[key] = time.Now()
+	log.Print(msg)
 }
 
 func (b *Bridge) runSSDP(stop <-chan struct{}) {
@@ -638,6 +638,16 @@ func (b *Bridge) runSSDP(stop <-chan struct{}) {
 		return
 	}
 	defer conn.Close()
+
+	// Dedicated unicast UDP socket bound to LAN IP so M-SEARCH replies always carry src=b.ip
+	replyConn := conn
+	if uconn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(b.ip), Port: 0}); err == nil {
+		replyConn = uconn
+		defer uconn.Close()
+		log.Printf("ssdp: unicast reply socket bound to %s", uconn.LocalAddr().String())
+	} else {
+		log.Printf("ssdp: unicast socket fallback to mcast conn: %v", err)
+	}
 
 	// Respond to M-SEARCH
 	go func() {
@@ -666,11 +676,13 @@ func (b *Bridge) runSSDP(stop <-chan struct{}) {
 					matched = true
 					resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: %s\r\nEXT:\r\nLOCATION: %s\r\nSERVER: Linux/4.19 UPnP/1.0 EchoAudioHub/1.2\r\nST: %s\r\nUSN: %s\r\nBOOTID.UPNP.ORG: %d\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n",
 						date, loc, t.nt, t.usn, b.bootID)
-					_, _ = conn.WriteToUDP([]byte(resp), raddr)
+					if _, err := replyConn.WriteToUDP([]byte(resp), raddr); err != nil {
+						b.logThrottled("err:"+raddr.IP.String(), fmt.Sprintf("ssdp: reply error to %s: %v", raddr.String(), err))
+					}
 				}
 			}
 			if matched {
-				b.logSearch(raddr.IP.String(), st)
+				b.logThrottled("ms:"+raddr.IP.String()+":"+st, fmt.Sprintf("ssdp: M-SEARCH from %s (ST=%s)", raddr.String(), st))
 			}
 		}
 	}()
@@ -686,6 +698,18 @@ func (b *Bridge) runSSDP(stop <-chan struct{}) {
 			b.sendNotify(conn, maddr, "ssdp:byebye")
 			return
 		}
+	}
+}
+
+func (b *Bridge) serveXML(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		b.logThrottled("http:"+host+":"+r.URL.Path, fmt.Sprintf("http: GET %s from %s (%s)", r.URL.Path, host, r.UserAgent()))
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		_, _ = io.WriteString(w, body)
 	}
 }
 
@@ -708,22 +732,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/device.xml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		_, _ = io.WriteString(w, b.deviceXML())
-	})
-	mux.HandleFunc("/avtransport.xml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		_, _ = io.WriteString(w, avtSCPD)
-	})
-	mux.HandleFunc("/renderingcontrol.xml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		_, _ = io.WriteString(w, rcSCPD)
-	})
-	mux.HandleFunc("/connectionmanager.xml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		_, _ = io.WriteString(w, cmSCPD)
-	})
+	mux.HandleFunc("/device.xml", b.serveXML(b.deviceXML()))
+	mux.HandleFunc("/avtransport.xml", b.serveXML(avtSCPD))
+	mux.HandleFunc("/renderingcontrol.xml", b.serveXML(rcSCPD))
+	mux.HandleFunc("/connectionmanager.xml", b.serveXML(cmSCPD))
 	mux.HandleFunc("/control/avtransport", b.handleAVT)
 	mux.HandleFunc("/control/renderingcontrol", b.handleRC)
 	mux.HandleFunc("/control/connectionmanager", b.handleCM)
