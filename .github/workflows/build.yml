@@ -139,7 +139,7 @@ jobs:
       - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git
+          sudo apt-get install -y cmake ninja-build curl xz-utils bzip2 file git libboost-dev
       - name: Setup Bootlin ARMv7 musl static toolchain
         run: |
           sudo mkdir -p /opt/toolchain
@@ -160,6 +160,9 @@ jobs:
           cd /tmp/src
           git clone --depth 1 --branch "v${SNAPCAST_VER}" https://github.com/badaix/snapcast.git
           cd snapcast
+          # Make ALSA and OpenSSL optional (we only need plain TCP + file/FIFO PCM output)
+          sed -i 's/pkg_search_module(ALSA REQUIRED alsa)/pkg_search_module(ALSA alsa)/' CMakeLists.txt
+          sed -i 's/find_package(OpenSSL REQUIRED)/set(OPENSSL_FOUND FALSE)/' CMakeLists.txt
           cmake -S . -B build -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=armv7l \
@@ -167,21 +170,23 @@ jobs:
             -DCMAKE_CXX_COMPILER="${TC_PREFIX}-g++" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-static" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DBoost_INCLUDE_DIR=/usr/include \
             -DBUILD_SERVER=OFF \
             -DBUILD_CLIENT=ON \
             -DBUILD_TESTS=OFF \
-            -DBUILD_WITH_ALSA=OFF \
+            -DBUILD_WITH_JACK=OFF \
             -DBUILD_WITH_PULSE=OFF \
-            -DBUILD_WITH_PIPEWIRE=OFF \
             -DBUILD_WITH_AVAHI=OFF \
-            -DBUILD_WITH_SSL=OFF \
             -DBUILD_WITH_OPUS=OFF \
             -DBUILD_WITH_FLAC=OFF \
             -DBUILD_WITH_VORBIS=OFF \
+            -DBUILD_WITH_TREMOR=OFF \
             -DBUILD_WITH_EXPAT=OFF
           cmake --build build -j"$(nproc)" --target snapclient
           mkdir -p "$GITHUB_WORKSPACE/dist/bin"
-          cp build/bin/snapclient "$GITHUB_WORKSPACE/dist/bin/snapclient"
+          cp bin/snapclient "$GITHUB_WORKSPACE/dist/bin/snapclient"
           "${TC_PREFIX}-strip" "$GITHUB_WORKSPACE/dist/bin/snapclient"
           file "$GITHUB_WORKSPACE/dist/bin/snapclient"
           ls -lh "$GITHUB_WORKSPACE/dist/bin/snapclient"
